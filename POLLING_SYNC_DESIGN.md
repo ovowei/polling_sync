@@ -2,17 +2,27 @@
 
 ## 概述
 
-本实现将原有的 `cudaLaunchHostFunc` / `cudaStreamSynchronize` 同步方式替换为基于内存轮询的低延迟同步机制。
+本实现提供基于内存轮询的 CPU-GPU 同步机制，适用于**需要数据传输**的场景。
 
-### 原有方式的问题
-- `cudaLaunchHostFunc` 有内核启动开销
-- `cudaStreamSynchronize` 会阻塞 GPU 流
-- 整体延迟较高，不适合频繁的小任务同步
-
-### 新方式的优势
+### 设计目标
 - 使用 pinned memory 实现 CPU-GPU 直接内存共享
-- 轮询方式避免了内核启动和流同步的开销
-- 可以实现更低的端到端延迟
+- 数据传输使用 cudaMemcpyAsync (DMA)，不占用 SM
+- Kernel 只负责信号同步，最小化 GPU 占用
+
+### 适用场景
+- **推荐使用**: CPU-GPU 间有数据传输的任务（如 expert offloading）
+- **不推荐**: 仅需信号同步、无数据传输的场景（cudaLaunchHostFunc 更快）
+
+## 性能对比
+
+| 场景 | cudaLaunchHostFunc | Polling | 差异 |
+|------|-------------------|---------|------|
+| 仅信号同步 | 6.44 us | 12.64 us | CUDA 快 ~2x |
+| 带 64B 数据拷贝 | 22.18 us | 16.07 us | **Polling 快 ~28%** |
+
+### 结论
+- **仅信号同步**: cudaLaunchHostFunc 更优（NVIDIA 高度优化的中断机制）
+- **带数据传输**: Polling 更优（避免了 cudaLaunchHostFunc 后"通知 GPU 继续"的开销）
 
 ## 架构设计
 
@@ -20,20 +30,19 @@
 ┌─────────────────────────────────────────────────────────────────┐
 │                         Pinned Memory                            │
 │  ┌─────────────────────────────────────────────────────────┐    │
-│  │  SyncSlot[0]                                             │    │
+│  │  SyncSlot                                                │    │
 │  │  ├── signal (volatile int32_t) ◄─── CPU/GPU 都可读写     │    │
-│  │  ├── TaskDescriptor (func_ptr, user_data, sizes)        │    │
-│  │  ├── host_input_buffer  ◄─── GPU写, CPU读               │    │
-│  │  └── host_output_buffer ◄─── CPU写, GPU读               │    │
+│  │  └── user_data (void*)         ◄─── 传给 CPU 的参数      │    │
 │  ├─────────────────────────────────────────────────────────┤    │
-│  │  SyncSlot[1] ... SyncSlot[N-1]                          │    │
+│  │  h_input[]   ◄─── cudaMemcpyAsync D2H, CPU 读           │    │
+│  │  h_output[]  ◄─── CPU 写, cudaMemcpyAsync H2D           │    │
 │  └─────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────┘
          ▲                                        ▲
-         │                                        │
+         │ DMA                                    │ Poll
     ┌────┴────┐                              ┌────┴────┐
     │   GPU   │                              │   CPU   │
-    │ Kernel  │                              │ Polling │
+    │ Stream  │                              │ Polling │
     │         │                              │ Thread  │
     └─────────┘                              └─────────┘
 ```
@@ -45,8 +54,7 @@
 enum SignalState {
   SIGNAL_IDLE = 0,           // 空闲状态，slot 可用
   SIGNAL_GPU_DATA_READY = 1, // GPU 已写入数据，等待 CPU 处理
-  SIGNAL_CPU_DONE = 2,       // CPU 处理完成，等待 GPU 取回结果
-  SIGNAL_SHUTDOWN = 3,       // 关闭信号
+  SIGNAL_CPU_DONE = 2,       // CPU 处理完成，GPU 可继续
 };
 ```
 
@@ -56,44 +64,37 @@ enum SignalState {
 时间轴:
 ────────────────────────────────────────────────────────────────────►
 
-GPU Stream:
+GPU Stream (submit_and_wait):
   │
-  ├─► 1. 启动 submit_and_wait_kernel
+  ├─► 1. cudaMemcpyAsync D2H (Copy Engine, 不占用 SM)
+  │
+  ├─► 2. signal_and_wait_kernel <<<1,1>>>
   │       │
-  │       ├─► 1a. memcpy: device_input → host_input_buffer
+  │       ├─► 2a. slot->user_data = user_data
   │       │
-  │       ├─► 1b. 设置 TaskDescriptor (func_ptr, user_data, sizes)
+  │       ├─► 2b. __threadfence_system()
   │       │
-  │       ├─► 1c. __threadfence_system()
-  │       │
-  │       ├─► 1d. signal = GPU_DATA_READY  ─────────────────────────┐
-  │       │                                                         │
-  │       ├─► 1e. 轮询等待 signal == CPU_DONE  ◄────────────────────┼──┐
-  │       │                                                         │  │
-  │       ├─► 1f. memcpy: host_output_buffer → device_output       │  │
-  │       │                                                         │  │
-  │       └─► 1g. signal = IDLE                                    │  │
-  │                                                                 │  │
-  └─► 2. 继续后续 GPU 操作                                          │  │
-                                                                    │  │
-CPU Polling Thread:                                                 │  │
-  │                                                                 │  │
-  ├─► 持续轮询所有 slot 的 signal                                   │  │
-  │       │                                                         │  │
-  │       ├─► 检测到 signal == GPU_DATA_READY  ◄────────────────────┘  │
-  │       │                                                            │
-  │       ├─► 读取 TaskDescriptor                                      │
-  │       │                                                            │
-  │       ├─► 调用 worker_func(slot_id, task, input, output)          │
-  │       │       │                                                    │
-  │       │       ├─► 解析参数                                         │
-  │       │       ├─► 读取 host_input_buffer                          │
-  │       │       ├─► 执行 CPU 计算                                    │
-  │       │       └─► 写入 host_output_buffer                         │
-  │       │                                                            │
-  │       ├─► memory_fence()                                          │
-  │       │                                                            │
-  │       └─► signal = CPU_DONE  ──────────────────────────────────────┘
+  │       ├─► 2c. signal = GPU_DATA_READY  ────────────────────────┐
+  │       │                                                        │
+  │       ├─► 2d. 轮询等待 signal == CPU_DONE  ◄───────────────────┼──┐
+  │       │                                                        │  │
+  │       └─► 2e. signal = IDLE                                   │  │
+  │                                                                │  │
+  ├─► 3. cudaMemcpyAsync H2D (Copy Engine, 不占用 SM)             │  │
+  │                                                                │  │
+  └─► 4. 继续后续 GPU 操作                                         │  │
+                                                                   │  │
+CPU Polling Thread:                                                │  │
+  │                                                                │  │
+  ├─► 持续轮询 slot->signal                                        │  │
+  │       │                                                        │  │
+  │       ├─► 检测到 signal == GPU_DATA_READY  ◄───────────────────┘  │
+  │       │                                                           │
+  │       ├─► 读取 h_input, 执行 CPU 计算, 写入 h_output             │
+  │       │                                                           │
+  │       ├─► memory_fence()                                         │
+  │       │                                                           │
+  │       └─► signal = CPU_DONE  ─────────────────────────────────────┘
   │
   └─► 继续轮询
 ```
