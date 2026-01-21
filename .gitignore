@@ -1,6 +1,5 @@
 # Compiled binaries
 polling_sync_test
-polling_sync_v2_test
 
 # Object files
 *.o

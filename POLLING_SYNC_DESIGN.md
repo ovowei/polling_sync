@@ -101,35 +101,21 @@ CPU Polling Thread:                                                 │  │
 ## 文件结构
 
 ```
-cpu_backend/
-├── polling_sync.h      # 头文件：数据结构和接口定义
-├── polling_sync.cpp    # CPU 端实现：CPUPollingSyncManager
-├── polling_sync.cu     # GPU 端实现：CUDA kernels
+polling_sync/
+├── polling_sync.cuh        # Header-only 实现（kernel + host API）
+├── polling_sync_test.cu    # 测试和延迟对比
 └── POLLING_SYNC_DESIGN.md  # 本文档
 ```
 
 ## 关键数据结构
 
 ### SyncSlot
-每个 slot 代表一个独立的同步通道，支持流水线操作：
+同步槽（必须在 pinned memory 中）：
 ```cpp
 struct alignas(64) SyncSlot {
-  volatile int32_t signal;    // 信号标志
-  int32_t slot_id;            // slot 编号
-  TaskDescriptor task;        // 任务描述符
-  void* host_input_buffer;    // 输入缓冲区指针
-  void* host_output_buffer;   // 输出缓冲区指针
-};
-```
-
-### TaskDescriptor
-描述 CPU 需要执行的任务：
-```cpp
-struct alignas(64) TaskDescriptor {
-  void* func_ptr;     // 函数指针
-  void* user_data;    // 用户数据指针
-  size_t input_size;  // 输入数据大小
-  size_t output_size; // 输出数据大小
+  volatile int32_t signal;  // 信号标志
+  void* user_data;          // 传给 CPU 的用户数据
+  char _padding[...];       // 填充到 64 字节
 };
 ```
 
@@ -137,35 +123,40 @@ struct alignas(64) TaskDescriptor {
 
 ### 初始化
 ```cpp
-#include "polling_sync.h"
+#include "polling_sync.cuh"
 
 using namespace polling_sync;
 
-// 配置
-PollingSyncConfig config;
-config.num_slots = 4;              // 4 个并发 slot
-config.input_buffer_size = 1 << 20;  // 1 MB 输入缓冲
-config.output_buffer_size = 1 << 20; // 1 MB 输出缓冲
-config.polling_interval_ns = 0;    // busy wait 模式
+// 创建同步槽
+SyncSlot* slot;
+create_sync_slot(&slot);
 
-// 创建 CPU 端管理器
-auto cpu_manager = std::make_unique<CPUPollingSyncManager>(
-    config,
-    [](int slot_id, TaskDescriptor* task, void* input, void* output) {
-        // 在这里处理 CPU 任务
-        auto func = reinterpret_cast<void(*)(void*, void*, void*)>(task->func_ptr);
-        func(input, output, task->user_data);
+// 分配 pinned memory 缓冲区
+float* h_input;
+float* h_output;
+cudaHostAlloc(&h_input, DATA_SIZE, cudaHostAllocDefault);
+cudaHostAlloc(&h_output, DATA_SIZE, cudaHostAllocDefault);
+
+// 分配 device memory
+float* d_input;
+float* d_output;
+cudaMalloc(&d_input, DATA_SIZE);
+cudaMalloc(&d_output, DATA_SIZE);
+```
+
+### CPU 轮询线程
+```cpp
+// 在单独的线程中轮询 slot->signal
+while (!should_stop) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (slot->signal == SIGNAL_GPU_DATA_READY) {
+        // 执行 CPU 计算
+        process(h_input, h_output, slot->user_data);
+
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        slot->signal = SIGNAL_CPU_DONE;
     }
-);
-
-// 启动轮询线程
-cpu_manager->start();
-
-// 创建 GPU 端启动器
-auto gpu_launcher = std::make_unique<GPUSyncKernelLauncher>(
-    cpu_manager->get_device_slots(),
-    cpu_manager->get_num_slots()
-);
+}
 ```
 
 ### GPU 端提交任务
@@ -173,47 +164,39 @@ auto gpu_launcher = std::make_unique<GPUSyncKernelLauncher>(
 cudaStream_t stream;
 cudaStreamCreate(&stream);
 
-// 同步方式：提交并等待
-gpu_launcher->submit_and_wait(
-    stream,
-    0,                    // slot_id
-    (void*)my_cpu_func,   // 函数指针
-    user_data,            // 用户数据
-    device_input,         // 设备端输入
-    input_size,           // 输入大小
-    device_output,        // 设备端输出
-    output_size           // 输出大小
-);
+// 提交并等待（包含数据传输）
+submit_and_wait(stream, slot, user_data,
+                d_input, h_input, input_size,
+                d_output, h_output, output_size);
 
-// 或者异步方式
-gpu_launcher->submit_async(stream, 0, func, user_data, device_input, input_size);
-// ... 可以做其他 GPU 工作 ...
-gpu_launcher->wait_and_retrieve(stream, 0, device_output, output_size);
+cudaStreamSynchronize(stream);
+
+// 或者仅信号同步（无数据传输）
+signal_and_wait_only(stream, slot, user_data);
 ```
 
-### 关闭
+### 清理
 ```cpp
-cpu_manager->stop();
+destroy_sync_slot(slot);
+cudaFreeHost(h_input);
+cudaFreeHost(h_output);
+cudaFree(d_input);
+cudaFree(d_output);
 ```
 
 ## 性能优化
 
 ### 1. 内存对齐
-所有共享数据结构都按 cache line (64 bytes) 对齐，避免 false sharing。
+SyncSlot 按 cache line (64 bytes) 对齐，避免 false sharing。
 
-### 2. 多线程数据拷贝
-对于大数据块，使用多线程 kernel 并行拷贝：
-```cpp
-// 小数据 (<4KB): 单线程 kernel
-// 大数据 (>=4KB): 256 线程 kernel
-```
+### 2. DMA 数据传输
+使用 cudaMemcpyAsync 通过 Copy Engine 传输数据，不占用 SM。
 
-### 3. 流水线
-多个 slot 支持流水线操作，GPU 可以在等待一个 slot 时处理其他任务。
+### 3. 单 Kernel 同步
+合并 signal 和 wait 到单个 kernel，减少 kernel 启动开销。
 
-### 4. Busy Wait vs Sleep
-- `polling_interval_ns = 0`: Busy wait，最低延迟
-- `polling_interval_ns > 0`: 定期休眠，降低 CPU 占用
+### 4. Busy Wait
+CPU 轮询线程使用 busy wait 模式，实现最低延迟。
 
 ## 内存一致性
 
@@ -240,29 +223,19 @@ int32_t sig = slot->signal;
 
 ## 与现有代码的集成
 
-### 替换 cudaLaunchHostFunc
+### 替换 cudaLaunchHostFunc + cudaMemcpyAsync
 原代码:
 ```cpp
-cudaLaunchHostFunc(stream, (cudaHostFn_t)func, args);
+cudaMemcpyAsync(h_input, d_input, size, cudaMemcpyDeviceToHost, stream);
+cudaLaunchHostFunc(stream, host_func, args);
+cudaMemcpyAsync(d_output, h_output, size, cudaMemcpyHostToDevice, stream);
 ```
 
 新代码:
 ```cpp
-gpu_launcher->submit_and_wait(stream, slot_id, func, args, input, in_size, output, out_size);
-```
-
-### 替换 sync_with_cuda_stream
-原代码:
-```cpp
-void sync_with_cuda_stream(intptr_t stream, size_t allow_n_pending) {
-    cudaLaunchHostFunc((cudaStream_t)stream, (cudaHostFn_t)&sync_, (void*)args);
-}
-```
-
-新代码:
-```cpp
-// 使用轮询同步，不需要显式的 sync 调用
-// 任务提交后自动同步
+submit_and_wait(stream, slot, user_data,
+                d_input, h_input, input_size,
+                d_output, h_output, output_size);
 ```
 
 ## 注意事项
@@ -277,5 +250,4 @@ void sync_with_cuda_stream(intptr_t stream, size_t allow_n_pending) {
 1. [ ] 添加超时机制
 2. [ ] 支持多 GPU
 3. [ ] 添加性能计数器
-4. [ ] 优化大数据块的拷贝（使用 cudaMemcpyAsync）
-5. [ ] 集成到现有的 CPUInfer 类中
+4. [ ] 集成到现有的 CPUInfer 类中

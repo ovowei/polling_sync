@@ -1,401 +1,379 @@
 /**
  * @Description  : Test for polling-based CPU-GPU synchronization
- * @Author       : Generated
- * @Date         : 2025-01-20
- * @Version      : 1.0.0
+ * @Date         : 2025-01-21
  *
  * Compile:
- *   nvcc -o polling_sync_test polling_sync_test.cu polling_sync.cu polling_sync.cpp \
- *        -DKTRANSFORMERS_USE_CUDA -lpthread
+ *   nvcc -o polling_sync_test polling_sync_test.cu -lpthread -O3
  *
  * Run:
  *   ./polling_sync_test
  */
 
-#include "polling_sync.h"
+#include "polling_sync.cuh"
 
-#include <cuda_runtime.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <chrono>
 #include <thread>
 
 using namespace polling_sync;
 
-// Simple CPU function that doubles each float in the input
-void cpu_double_floats(void* input, void* output, void* user_data) {
-  size_t count = *reinterpret_cast<size_t*>(user_data);
-  float* in = reinterpret_cast<float*>(input);
-  float* out = reinterpret_cast<float*>(output);
+// ============================================================================
+// CPU Polling Thread
+// ============================================================================
 
-  for (size_t i = 0; i < count; i++) {
-    out[i] = in[i] * 2.0f;
-  }
-}
+class CPUPoller {
+public:
+    using WorkerFunc = void (*)(void* user_data, void* input, void* output);
 
-// Test basic functionality
-void test_basic() {
-  printf("\n=== Test: Basic Functionality ===\n");
+    CPUPoller(SyncSlot* slot, void* h_input, void* h_output, WorkerFunc func)
+        : slot_(slot), h_input_(h_input), h_output_(h_output),
+          worker_func_(func), running_(false), should_stop_(false) {}
 
-  const int NUM_ELEMENTS = 1024;
-  const size_t DATA_SIZE = NUM_ELEMENTS * sizeof(float);
-
-  // Configure
-  PollingSyncConfig config;
-  config.num_slots = 1;
-  config.input_buffer_size = DATA_SIZE;
-  config.output_buffer_size = DATA_SIZE;
-  config.polling_interval_ns = 0;  // busy wait
-
-  // User data (element count)
-  size_t count = NUM_ELEMENTS;
-
-  // Create CPU manager with worker function
-  CPUPollingSyncManager cpu_manager(config, [&count](int slot_id, TaskDescriptor* task, void* input, void* output) {
-    printf("CPU: Received task on slot %d, input_size=%zu\n", slot_id, task->input_size);
-
-    // Call the actual function
-    auto func = reinterpret_cast<void(*)(void*, void*, void*)>(task->func_ptr);
-    func(input, output, task->user_data);
-
-    printf("CPU: Task completed on slot %d\n", slot_id);
-  });
-
-  // Start polling thread
-  cpu_manager.start();
-
-  // Create GPU launcher
-  GPUSyncKernelLauncher gpu_launcher(cpu_manager.get_device_slots(), config.num_slots);
-
-  // Allocate device memory
-  float* d_input;
-  float* d_output;
-  cudaMalloc(&d_input, DATA_SIZE);
-  cudaMalloc(&d_output, DATA_SIZE);
-
-  // Initialize input data on host and copy to device
-  float* h_input = new float[NUM_ELEMENTS];
-  float* h_output = new float[NUM_ELEMENTS];
-
-  for (int i = 0; i < NUM_ELEMENTS; i++) {
-    h_input[i] = static_cast<float>(i);
-  }
-
-  cudaMemcpy(d_input, h_input, DATA_SIZE, cudaMemcpyHostToDevice);
-
-  // Create stream
-  cudaStream_t stream;
-  cudaStreamCreate(&stream);
-
-  printf("GPU: Submitting task...\n");
-
-  // Submit task via polling sync
-  gpu_launcher.submit_and_wait(
-      stream,
-      0,  // slot_id
-      reinterpret_cast<void*>(cpu_double_floats),
-      &count,
-      d_input,
-      DATA_SIZE,
-      d_output,
-      DATA_SIZE);
-
-  // Synchronize stream
-  cudaStreamSynchronize(stream);
-
-  printf("GPU: Task completed, copying result back...\n");
-
-  // Copy result back
-  cudaMemcpy(h_output, d_output, DATA_SIZE, cudaMemcpyDeviceToHost);
-
-  // Verify result
-  bool success = true;
-  for (int i = 0; i < NUM_ELEMENTS; i++) {
-    float expected = h_input[i] * 2.0f;
-    if (std::abs(h_output[i] - expected) > 1e-5) {
-      printf("Mismatch at index %d: expected %f, got %f\n", i, expected, h_output[i]);
-      success = false;
-      break;
+    void start() {
+        should_stop_ = false;
+        running_ = true;
+        thread_ = std::thread(&CPUPoller::poll_loop, this);
     }
-  }
 
-  if (success) {
-    printf("PASS: All %d elements verified correctly!\n", NUM_ELEMENTS);
-  } else {
-    printf("FAIL: Verification failed!\n");
-  }
+    void stop() {
+        should_stop_ = true;
+        // 设置 shutdown 信号以唤醒轮询
+        slot_->signal = SIGNAL_CPU_DONE;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        running_ = false;
+    }
 
-  // Cleanup
-  cpu_manager.stop();
-  cudaStreamDestroy(stream);
-  cudaFree(d_input);
-  cudaFree(d_output);
-  delete[] h_input;
-  delete[] h_output;
-}
+private:
+    void poll_loop() {
+        while (!should_stop_) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            int32_t sig = slot_->signal;
 
-// Test latency - polling sync (NO data copy, just signal round-trip)
-void test_latency_polling_no_copy() {
-  printf("\n=== Test: Polling Sync Latency (signal only, no memcpy) ===\n");
+            if (sig == SIGNAL_GPU_DATA_READY) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
 
-  const int NUM_ITERATIONS = 1000;
+                // 执行用户的 worker 函数
+                if (worker_func_) {
+                    worker_func_(slot_->user_data, h_input_, h_output_);
+                }
 
-  // Configure with minimal buffer
-  PollingSyncConfig config;
-  config.num_slots = 1;
-  config.input_buffer_size = 64;
-  config.output_buffer_size = 64;
-  config.polling_interval_ns = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                slot_->signal = SIGNAL_CPU_DONE;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+        }
+    }
 
-  // Counter to verify it works
-  volatile int counter = 0;
-
-  // Worker just increments counter - same as cudaLaunchHostFunc test
-  CPUPollingSyncManager cpu_manager(config, [](int slot_id, TaskDescriptor* task, void* input, void* output) {
-    volatile int* p = reinterpret_cast<volatile int*>(task->user_data);
-    if (p) (*p)++;
-  });
-
-  cpu_manager.start();
-  GPUSyncKernelLauncher gpu_launcher(cpu_manager.get_device_slots(), config.num_slots);
-
-  cudaStream_t stream;
-  cudaStreamCreate(&stream);
-
-  // Warmup
-  for (int i = 0; i < 10; i++) {
-    gpu_launcher.submit_and_wait(stream, 0, nullptr, (void*)&counter, nullptr, 0, nullptr, 0);
-    cudaStreamSynchronize(stream);
-  }
-  counter = 0;
-
-  // Measure latency
-  auto start = std::chrono::high_resolution_clock::now();
-
-  for (int i = 0; i < NUM_ITERATIONS; i++) {
-    gpu_launcher.submit_and_wait(stream, 0, nullptr, (void*)&counter, nullptr, 0, nullptr, 0);
-    cudaStreamSynchronize(stream);
-  }
-
-  auto end = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-  double avg_latency_us = static_cast<double>(duration.count()) / NUM_ITERATIONS;
-  printf("Polling sync (signal only) average latency: %.2f us\n", avg_latency_us);
-
-  if (counter != NUM_ITERATIONS) {
-    printf("Warning: counter mismatch: %d vs %d\n", counter, NUM_ITERATIONS);
-  }
-
-  // Cleanup
-  cpu_manager.stop();
-  cudaStreamDestroy(stream);
-}
-
-// Test latency - polling sync WITH data copy
-void test_latency_polling_with_copy() {
-  printf("\n=== Test: Polling Sync Latency (with 64B memcpy) ===\n");
-
-  const int NUM_ITERATIONS = 1000;
-  const size_t DATA_SIZE = 64;
-
-  // Configure
-  PollingSyncConfig config;
-  config.num_slots = 1;
-  config.input_buffer_size = DATA_SIZE;
-  config.output_buffer_size = DATA_SIZE;
-  config.polling_interval_ns = 0;
-
-  // Worker copies input to output
-  CPUPollingSyncManager cpu_manager(config, [](int slot_id, TaskDescriptor* task, void* input, void* output) {
-    memcpy(output, input, task->input_size);
-  });
-
-  cpu_manager.start();
-  GPUSyncKernelLauncher gpu_launcher(cpu_manager.get_device_slots(), config.num_slots);
-
-  // Allocate device memory
-  char* d_input;
-  char* d_output;
-  cudaMalloc(&d_input, DATA_SIZE);
-  cudaMalloc(&d_output, DATA_SIZE);
-
-  cudaStream_t stream;
-  cudaStreamCreate(&stream);
-
-  // Warmup
-  for (int i = 0; i < 10; i++) {
-    gpu_launcher.submit_and_wait(stream, 0, nullptr, nullptr, d_input, DATA_SIZE, d_output, DATA_SIZE);
-    cudaStreamSynchronize(stream);
-  }
-
-  // Measure latency
-  auto start = std::chrono::high_resolution_clock::now();
-
-  for (int i = 0; i < NUM_ITERATIONS; i++) {
-    gpu_launcher.submit_and_wait(stream, 0, nullptr, nullptr, d_input, DATA_SIZE, d_output, DATA_SIZE);
-    cudaStreamSynchronize(stream);
-  }
-
-  auto end = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-  double avg_latency_us = static_cast<double>(duration.count()) / NUM_ITERATIONS;
-  printf("Polling sync (with 64B copy) average latency: %.2f us\n", avg_latency_us);
-
-  // Cleanup
-  cpu_manager.stop();
-  cudaStreamDestroy(stream);
-  cudaFree(d_input);
-  cudaFree(d_output);
-}
-
-// Compare with cudaLaunchHostFunc (signal only)
-void test_cudalaunchhostfunc_signal_only() {
-  printf("\n=== Test: cudaLaunchHostFunc (signal only) ===\n");
-
-  const int NUM_ITERATIONS = 1000;
-
-  // Test data
-  volatile int counter = 0;
-
-  // Host function for cudaLaunchHostFunc
-  auto host_func = [](void* data) {
-    volatile int* p = reinterpret_cast<volatile int*>(data);
-    (*p)++;
-  };
-
-  cudaStream_t stream;
-  cudaStreamCreate(&stream);
-
-  // Warmup
-  for (int i = 0; i < 10; i++) {
-    cudaLaunchHostFunc(stream, host_func, (void*)&counter);
-    cudaStreamSynchronize(stream);
-  }
-  counter = 0;
-
-  // Measure cudaLaunchHostFunc latency
-  auto start = std::chrono::high_resolution_clock::now();
-
-  for (int i = 0; i < NUM_ITERATIONS; i++) {
-    cudaLaunchHostFunc(stream, host_func, (void*)&counter);
-    cudaStreamSynchronize(stream);
-  }
-
-  auto end = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-  double avg_latency_us = static_cast<double>(duration.count()) / NUM_ITERATIONS;
-  printf("cudaLaunchHostFunc (signal only) average latency: %.2f us\n", avg_latency_us);
-
-  if (counter != NUM_ITERATIONS) {
-    printf("Warning: counter mismatch: %d vs %d\n", counter, NUM_ITERATIONS);
-  }
-
-  cudaStreamDestroy(stream);
-}
-
-// Structure for cudaLaunchHostFunc with data copy test
-struct HostFuncCopyArgs {
-  void* pinned_input;
-  void* pinned_output;
-  size_t size;
+    SyncSlot* slot_;
+    void* h_input_;
+    void* h_output_;
+    WorkerFunc worker_func_;
+    std::thread thread_;
+    std::atomic<bool> running_;
+    std::atomic<bool> should_stop_;
 };
 
-// Compare with cudaLaunchHostFunc (with data copy using cudaMemcpyAsync)
-void test_cudalaunchhostfunc_with_copy() {
-  printf("\n=== Test: cudaLaunchHostFunc + cudaMemcpyAsync (with 64B copy) ===\n");
+// ============================================================================
+// Tests
+// ============================================================================
 
-  const int NUM_ITERATIONS = 1000;
-  const size_t DATA_SIZE = 64;
+// Test: 基础功能测试
+void test_basic() {
+    printf("\n=== Test: Basic Functionality ===\n");
 
-  // Allocate pinned and device memory
-  char* h_input;
-  char* h_output;
-  char* d_input;
-  char* d_output;
+    const int NUM_FLOATS = 1024;
+    const size_t DATA_SIZE = NUM_FLOATS * sizeof(float);
 
-  cudaHostAlloc(&h_input, DATA_SIZE, cudaHostAllocDefault);
-  cudaHostAlloc(&h_output, DATA_SIZE, cudaHostAllocDefault);
-  cudaMalloc(&d_input, DATA_SIZE);
-  cudaMalloc(&d_output, DATA_SIZE);
+    // 1. 分配内存
+    SyncSlot* slot;
+    create_sync_slot(&slot);
 
-  HostFuncCopyArgs args = {h_input, h_output, DATA_SIZE};
+    float* h_input;
+    float* h_output;
+    cudaHostAlloc(&h_input, DATA_SIZE, cudaHostAllocDefault);
+    cudaHostAlloc(&h_output, DATA_SIZE, cudaHostAllocDefault);
 
-  // Host function that does memcpy
-  auto host_func = [](void* data) {
-    HostFuncCopyArgs* a = reinterpret_cast<HostFuncCopyArgs*>(data);
-    memcpy(a->pinned_output, a->pinned_input, a->size);
-  };
+    float* d_input;
+    float* d_output;
+    cudaMalloc(&d_input, DATA_SIZE);
+    cudaMalloc(&d_output, DATA_SIZE);
 
-  cudaStream_t stream;
-  cudaStreamCreate(&stream);
+    // 2. 初始化输入数据
+    float* init_data = new float[NUM_FLOATS];
+    for (int i = 0; i < NUM_FLOATS; i++) {
+        init_data[i] = static_cast<float>(i);
+    }
+    cudaMemcpy(d_input, init_data, DATA_SIZE, cudaMemcpyHostToDevice);
 
-  // Warmup
-  for (int i = 0; i < 10; i++) {
-    cudaMemcpyAsync(h_input, d_input, DATA_SIZE, cudaMemcpyDeviceToHost, stream);
-    cudaLaunchHostFunc(stream, host_func, &args);
-    cudaMemcpyAsync(d_output, h_output, DATA_SIZE, cudaMemcpyHostToDevice, stream);
+    // 3. 启动 CPU poller (worker: 每个 float 乘以 2)
+    size_t count = NUM_FLOATS;
+    CPUPoller poller(slot, h_input, h_output,
+        [](void* user_data, void* input, void* output) {
+            size_t n = *reinterpret_cast<size_t*>(user_data);
+            float* in = reinterpret_cast<float*>(input);
+            float* out = reinterpret_cast<float*>(output);
+            for (size_t i = 0; i < n; i++) {
+                out[i] = in[i] * 2.0f;
+            }
+        }
+    );
+    poller.start();
+
+    // 4. 提交任务
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+
+    submit_and_wait(stream, slot, &count,
+                    d_input, h_input, DATA_SIZE,
+                    d_output, h_output, DATA_SIZE);
+
     cudaStreamSynchronize(stream);
-  }
 
-  // Measure
-  auto start = std::chrono::high_resolution_clock::now();
+    // 5. 验证结果
+    float* result = new float[NUM_FLOATS];
+    cudaMemcpy(result, d_output, DATA_SIZE, cudaMemcpyDeviceToHost);
 
-  for (int i = 0; i < NUM_ITERATIONS; i++) {
-    // D2H copy
-    cudaMemcpyAsync(h_input, d_input, DATA_SIZE, cudaMemcpyDeviceToHost, stream);
-    // CPU processing
-    cudaLaunchHostFunc(stream, host_func, &args);
-    // H2D copy
-    cudaMemcpyAsync(d_output, h_output, DATA_SIZE, cudaMemcpyHostToDevice, stream);
-    cudaStreamSynchronize(stream);
-  }
+    bool pass = true;
+    for (int i = 0; i < NUM_FLOATS; i++) {
+        float expected = init_data[i] * 2.0f;
+        if (std::abs(result[i] - expected) > 1e-5) {
+            printf("FAIL at index %d: expected %f, got %f\n", i, expected, result[i]);
+            pass = false;
+            break;
+        }
+    }
+    if (pass) {
+        printf("PASS: All %d elements verified!\n", NUM_FLOATS);
+    }
 
-  auto end = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-
-  double avg_latency_us = static_cast<double>(duration.count()) / NUM_ITERATIONS;
-  printf("cudaLaunchHostFunc + cudaMemcpyAsync (64B) average latency: %.2f us\n", avg_latency_us);
-
-  // Cleanup
-  cudaStreamDestroy(stream);
-  cudaFreeHost(h_input);
-  cudaFreeHost(h_output);
-  cudaFree(d_input);
-  cudaFree(d_output);
+    // 6. 清理
+    poller.stop();
+    cudaStreamDestroy(stream);
+    destroy_sync_slot(slot);
+    cudaFreeHost(h_input);
+    cudaFreeHost(h_output);
+    cudaFree(d_input);
+    cudaFree(d_output);
+    delete[] init_data;
+    delete[] result;
 }
 
+// Test: 延迟测试（仅信号同步）
+void test_latency_signal_only() {
+    printf("\n=== Test: Latency (signal only) ===\n");
+
+    const int NUM_ITERS = 1000;
+
+    SyncSlot* slot;
+    create_sync_slot(&slot);
+
+    volatile int counter = 0;
+    CPUPoller poller(slot, nullptr, nullptr,
+        [](void* user_data, void* input, void* output) {
+            volatile int* p = reinterpret_cast<volatile int*>(user_data);
+            if (p) (*p)++;
+        }
+    );
+    poller.start();
+
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+
+    // Warmup
+    for (int i = 0; i < 10; i++) {
+        signal_and_wait_only(stream, slot, (void*)&counter);
+        cudaStreamSynchronize(stream);
+    }
+    counter = 0;
+
+    // Measure
+    auto start = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < NUM_ITERS; i++) {
+        signal_and_wait_only(stream, slot, (void*)&counter);
+        cudaStreamSynchronize(stream);
+    }
+    auto end = std::chrono::high_resolution_clock::now();
+
+    double avg_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()
+                    / static_cast<double>(NUM_ITERS);
+
+    printf("Polling (signal only): %.2f us\n", avg_us);
+    printf("Counter: %d (expected %d)\n", counter, NUM_ITERS);
+
+    poller.stop();
+    cudaStreamDestroy(stream);
+    destroy_sync_slot(slot);
+}
+
+// Test: 延迟测试（带数据拷贝）
+void test_latency_with_copy() {
+    printf("\n=== Test: Latency (with 64B copy) ===\n");
+
+    const int NUM_ITERS = 1000;
+    const size_t DATA_SIZE = 64;
+
+    SyncSlot* slot;
+    create_sync_slot(&slot);
+
+    char* h_input;
+    char* h_output;
+    cudaHostAlloc(&h_input, DATA_SIZE, cudaHostAllocDefault);
+    cudaHostAlloc(&h_output, DATA_SIZE, cudaHostAllocDefault);
+
+    char* d_input;
+    char* d_output;
+    cudaMalloc(&d_input, DATA_SIZE);
+    cudaMalloc(&d_output, DATA_SIZE);
+
+    CPUPoller poller(slot, h_input, h_output,
+        [](void* user_data, void* input, void* output) {
+            memcpy(output, input, 64);
+        }
+    );
+    poller.start();
+
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+
+    // Warmup
+    for (int i = 0; i < 10; i++) {
+        submit_and_wait(stream, slot, nullptr,
+                        d_input, h_input, DATA_SIZE,
+                        d_output, h_output, DATA_SIZE);
+        cudaStreamSynchronize(stream);
+    }
+
+    // Measure
+    auto start = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < NUM_ITERS; i++) {
+        submit_and_wait(stream, slot, nullptr,
+                        d_input, h_input, DATA_SIZE,
+                        d_output, h_output, DATA_SIZE);
+        cudaStreamSynchronize(stream);
+    }
+    auto end = std::chrono::high_resolution_clock::now();
+
+    double avg_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count()
+                    / static_cast<double>(NUM_ITERS);
+
+    printf("Polling (with 64B copy): %.2f us\n", avg_us);
+
+    poller.stop();
+    cudaStreamDestroy(stream);
+    destroy_sync_slot(slot);
+    cudaFreeHost(h_input);
+    cudaFreeHost(h_output);
+    cudaFree(d_input);
+    cudaFree(d_output);
+}
+
+// Test: 对比 cudaLaunchHostFunc
+void test_compare_cudalaunchhostfunc() {
+    printf("\n=== Test: Compare with cudaLaunchHostFunc ===\n");
+
+    const int NUM_ITERS = 1000;
+
+    // ---- cudaLaunchHostFunc (signal only) ----
+    volatile int counter1 = 0;
+    auto host_func = [](void* data) {
+        volatile int* p = reinterpret_cast<volatile int*>(data);
+        (*p)++;
+    };
+
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+
+    for (int i = 0; i < 10; i++) {
+        cudaLaunchHostFunc(stream, host_func, (void*)&counter1);
+        cudaStreamSynchronize(stream);
+    }
+    counter1 = 0;
+
+    auto start1 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < NUM_ITERS; i++) {
+        cudaLaunchHostFunc(stream, host_func, (void*)&counter1);
+        cudaStreamSynchronize(stream);
+    }
+    auto end1 = std::chrono::high_resolution_clock::now();
+    double avg1 = std::chrono::duration_cast<std::chrono::microseconds>(end1 - start1).count()
+                  / static_cast<double>(NUM_ITERS);
+    printf("cudaLaunchHostFunc (signal only): %.2f us\n", avg1);
+
+    // ---- cudaLaunchHostFunc + cudaMemcpyAsync (with 64B copy) ----
+    const size_t DATA_SIZE = 64;
+    char* h_in;
+    char* h_out;
+    char* d_in;
+    char* d_out;
+    cudaHostAlloc(&h_in, DATA_SIZE, cudaHostAllocDefault);
+    cudaHostAlloc(&h_out, DATA_SIZE, cudaHostAllocDefault);
+    cudaMalloc(&d_in, DATA_SIZE);
+    cudaMalloc(&d_out, DATA_SIZE);
+
+    struct CopyArgs { void* in; void* out; size_t size; };
+    CopyArgs args = {h_in, h_out, DATA_SIZE};
+    auto copy_func = [](void* data) {
+        CopyArgs* a = reinterpret_cast<CopyArgs*>(data);
+        memcpy(a->out, a->in, a->size);
+    };
+
+    for (int i = 0; i < 10; i++) {
+        cudaMemcpyAsync(h_in, d_in, DATA_SIZE, cudaMemcpyDeviceToHost, stream);
+        cudaLaunchHostFunc(stream, copy_func, &args);
+        cudaMemcpyAsync(d_out, h_out, DATA_SIZE, cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+    }
+
+    auto start2 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < NUM_ITERS; i++) {
+        cudaMemcpyAsync(h_in, d_in, DATA_SIZE, cudaMemcpyDeviceToHost, stream);
+        cudaLaunchHostFunc(stream, copy_func, &args);
+        cudaMemcpyAsync(d_out, h_out, DATA_SIZE, cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+    }
+    auto end2 = std::chrono::high_resolution_clock::now();
+    double avg2 = std::chrono::duration_cast<std::chrono::microseconds>(end2 - start2).count()
+                  / static_cast<double>(NUM_ITERS);
+    printf("cudaLaunchHostFunc + cudaMemcpyAsync (64B): %.2f us\n", avg2);
+
+    cudaStreamDestroy(stream);
+    cudaFreeHost(h_in);
+    cudaFreeHost(h_out);
+    cudaFree(d_in);
+    cudaFree(d_out);
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
 int main() {
-  printf("Polling Sync Test\n");
-  printf("================\n");
+    printf("Polling Sync Test\n");
+    printf("====================\n");
 
-  // Check CUDA
-  int device_count;
-  cudaGetDeviceCount(&device_count);
-  if (device_count == 0) {
-    printf("No CUDA devices found!\n");
-    return 1;
-  }
+    int device_count;
+    cudaGetDeviceCount(&device_count);
+    if (device_count == 0) {
+        printf("No CUDA devices found!\n");
+        return 1;
+    }
 
-  cudaDeviceProp prop;
-  cudaGetDeviceProperties(&prop, 0);
-  printf("Using device: %s\n", prop.name);
+    cudaDeviceProp prop;
+    cudaGetDeviceProperties(&prop, 0);
+    printf("Device: %s\n", prop.name);
 
-  // Run tests
-  test_basic();
+    test_basic();
 
-  printf("\n========== LATENCY COMPARISON ==========\n");
+    printf("\n========== LATENCY COMPARISON ==========\n");
+    test_compare_cudalaunchhostfunc();
+    test_latency_signal_only();
+    test_latency_with_copy();
 
-  // Fair comparison: signal only (no data copy)
-  test_cudalaunchhostfunc_signal_only();
-  test_latency_polling_no_copy();
-
-  // Fair comparison: with data copy
-  test_cudalaunchhostfunc_with_copy();
-  test_latency_polling_with_copy();
-
-  printf("\n=== All tests completed ===\n");
-  return 0;
+    printf("\n=== All tests completed ===\n");
+    return 0;
 }

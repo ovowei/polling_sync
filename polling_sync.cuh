@@ -1,20 +1,20 @@
 /**
- * @Description  : Polling-based CPU-GPU synchronization v2 (optimized)
+ * @Description  : Polling-based CPU-GPU synchronization
  * @Date         : 2025-01-21
  *
- * 优化版本：
+ * 特性：
  * - 数据传输使用 cudaMemcpyAsync (DMA)
  * - Kernel 只负责信号同步（设置信号 + 等待）
  * - 合并 signal 和 wait 到一个 kernel
  */
 
-#ifndef POLLING_SYNC_V2_CUH
-#define POLLING_SYNC_V2_CUH
+#ifndef POLLING_SYNC_CUH
+#define POLLING_SYNC_CUH
 
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace polling_sync_v2 {
+namespace polling_sync {
 
 // 信号状态
 enum SignalState : int32_t {
@@ -145,6 +145,6 @@ inline void signal_and_wait_only(
     signal_and_wait_kernel<<<1, 1, 0, stream>>>(slot, user_data);
 }
 
-} // namespace polling_sync_v2
+} // namespace polling_sync
 
-#endif // POLLING_SYNC_V2_CUH
+#endif // POLLING_SYNC_CUH
